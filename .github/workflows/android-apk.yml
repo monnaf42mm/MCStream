@@ -18,38 +18,35 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Extract Project ZIP
+      - name: Find and Extract ZIP
         run: |
           mkdir -p source
 
-          for file in ./*.zip; do
-            [ -f "$file" ] || continue
-            unzip -oq "$file" -d source
-          done
+          ZIP_FILE=$(find . -type f -iname "*.zip" \
+            ! -path "./.git/*" | head -n 1)
 
-          # Extract any ZIP files inside the project ZIP
-          while find source -type f -name '*.zip' -print -quit | grep -q .; do
-            while IFS= read -r -d '' file; do
-              unzip -oq "$file" -d "$(dirname "$file")"
-              rm "$file"
-            done < <(find source -type f -name '*.zip' -print0)
-          done
-
-      - name: Find Android Project
-        run: |
-          PROJECT_FILE=$(find source -type f \
-            \( -name settings.gradle.kts -o -name settings.gradle \) \
-            -print -quit)
-
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "Gradle project not found!"
-            find source -maxdepth 4 -type f
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ZIP file not found!"
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
+          echo "Found: $ZIP_FILE"
+          chmod 644 "$ZIP_FILE"
+          unzip -t "$ZIP_FILE"
+          unzip -o "$ZIP_FILE" -d source
+
+      - name: Find Android Project
+        run: |
+          PROJECT_DIR=$(find source -type f \
+            -name settings.gradle.kts \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "Android project not found!"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -57,18 +54,15 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
       - name: Build APK
         run: |
-          gradle --no-daemon -p "$PROJECT_DIR" :app:assembleDebug
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: MCStream-APK
-          path: source/**/app/build/outputs/apk/debug/*.apk
+          path: source/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
