@@ -7,6 +7,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,28 +18,40 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Extract Android Project
+      - name: Extract Project ZIP
         run: |
-          ZIP_FILE=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Project ZIP not found!"
-            exit 1
-          fi
           mkdir -p source
-          unzip -q "$ZIP_FILE" -d source
 
-      - name: Find Project Folder
+          for file in ./*.zip; do
+            [ -f "$file" ] || continue
+            unzip -oq "$file" -d source
+          done
+
+          # Extract any ZIP files inside the project ZIP
+          while find source -type f -name '*.zip' -print -quit | grep -q .; do
+            while IFS= read -r -d '' file; do
+              unzip -oq "$file" -d "$(dirname "$file")"
+              rm "$file"
+            done < <(find source -type f -name '*.zip' -print0)
+          done
+
+      - name: Find Android Project
         run: |
-          PROJECT_DIR=$(find source -type f \
+          PROJECT_FILE=$(find source -type f \
             \( -name settings.gradle.kts -o -name settings.gradle \) \
-            | head -n 1 | xargs dirname)
-          if [ -z "$PROJECT_DIR" ]; then
+            -print -quit)
+
+          if [ -z "$PROJECT_FILE" ]; then
             echo "Gradle project not found!"
+            find source -maxdepth 4 -type f
             exit 1
           fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
 
-      - name: Set up JDK
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT_DIR"
+
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -45,10 +60,11 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.9'
 
       - name: Build APK
-        run: gradle -p "$PROJECT_DIR" assembleDebug
+        run: |
+          gradle --no-daemon -p "$PROJECT_DIR" :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
