@@ -1,3 +1,4 @@
+
 name: Build MCStream APK from ZIP
 
 on:
@@ -24,28 +25,35 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+
           if [ "${#zips[@]}" -eq 0 ]; then
-            echo "No project ZIP found in the repository root. Upload the MCStream project ZIP to the root."
+            echo "No project ZIP found in repository root."
             exit 1
           fi
+
           if [ "${#zips[@]}" -gt 1 ]; then
-            echo "More than one ZIP found in the repository root. Keep only one Android project ZIP, or edit this workflow to select one by name."
+            echo "More than one ZIP found. Keep only one."
             printf '%s\n' "${zips[@]}"
             exit 1
           fi
+
           mkdir -p "$RUNNER_TEMP/mcstream-project"
           unzip -q "${zips[0]}" -d "$RUNNER_TEMP/mcstream-project"
+
           project_dir="$(find "$RUNNER_TEMP/mcstream-project" -type f -name settings.gradle.kts -printf '%h\n' -quit)"
+
           if [ -z "$project_dir" ]; then
-            echo "Could not find settings.gradle.kts inside the ZIP. Make sure the ZIP contains the Android project."
+            echo "Could not find settings.gradle.kts."
             exit 1
           fi
+
           for required in build.gradle.kts app/build.gradle.kts app/src/main/AndroidManifest.xml; do
             if [ ! -f "$project_dir/$required" ]; then
-              echo "Missing required project file: $required"
+              echo "Missing required file: $required"
               exit 1
             fi
           done
+
           rsync -a --exclude='.git/' --exclude='.github/' "$project_dir/" "$GITHUB_WORKSPACE/"
 
       - name: Set up Java 17
@@ -55,7 +63,9 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
