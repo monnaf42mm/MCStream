@@ -63,6 +63,7 @@ data class MediaEntry(
 
 data class EpisodeEntry(val name: String, val season: Int, val number: Int, val summary: String)
 data class AddonEntry(val url: String, val name: String, val addonId: String, val catalogs: String)
+data class StreamEntry(val addonName: String, val title: String, val url: String, val subtitleUrl: String = "")
 
 private object McApi {
     private suspend fun get(url: String): String = withContext(Dispatchers.IO) {
@@ -127,7 +128,35 @@ private object McApi {
         val manifest = JSONObject(get("$base/manifest.json"))
         val catalogs = manifest.optJSONArray("catalogs") ?: JSONArray()
         val names = (0 until catalogs.length()).mapNotNull { catalogs.optJSONObject(it)?.optString("name") }
+        val resources = manifest.optJSONArray("resources")
+        val supportsStreams = resources?.let { arr -> (0 until arr.length()).any { i ->
+            val item = arr.opt(i)
+            if (item is JSONObject) item.optString("name") == "stream" else item.toString() == "stream"
+        } } ?: false
+        require(supportsStreams) { "এই Add-on-এর manifest-এ stream resource নেই" }
         return AddonEntry(base, manifest.optString("name", "Stremio Add-on"), manifest.optString("id"), names.joinToString())
+    }
+
+    suspend fun findStreams(addons: List<AddonEntry>, contentType: String, contentId: String): List<StreamEntry> {
+        require(contentType == "movie" || contentType == "series")
+        require(contentId.matches(Regex("[A-Za-z0-9._:-]{2,180}"))) { "Stremio ID সঠিক নয়" }
+        return addons.flatMap { addon ->
+            runCatching {
+                val encodedId = URLEncoder.encode(contentId, "UTF-8").replace("+", "%20")
+                val json = JSONObject(get("${addon.url}/stream/$contentType/$encodedId.json"))
+                val array = json.optJSONArray("streams") ?: JSONArray()
+                (0 until array.length()).mapNotNull { i ->
+                    val obj = array.optJSONObject(i) ?: return@mapNotNull null
+                    val url = obj.optString("url").ifBlank { obj.optString("externalUrl") }
+                    if (!url.startsWith("https://")) return@mapNotNull null
+                    val subtitles = obj.optJSONArray("subtitles")
+                    val subtitle = subtitles?.let { a -> (0 until a.length()).mapNotNull { j ->
+                        a.optJSONObject(j)?.optString("url")?.takeIf { it.startsWith("https://") }
+                    }.firstOrNull() } ?: ""
+                    StreamEntry(addon.name, obj.optString("title").ifBlank { obj.optString("name").ifBlank { "Stream ${i + 1}" } }, url, subtitle)
+                }
+            }.getOrDefault(emptyList())
+        }
     }
 
     private fun cleanHtml(value: String): String = value.replace(Regex("<[^>]*>"), " ").replace("&nbsp;", " ").replace("&amp;", "&").trim()
@@ -151,6 +180,8 @@ fun MCStreamApp() {
     var playerTitle by remember { mutableStateOf("") }
     var showPlayer by remember { mutableStateOf(false) }
     var addonUrl by remember { mutableStateOf("") }
+    var stremioId by remember { mutableStateOf("") }
+    var streamResults by remember { mutableStateOf<List<StreamEntry>>(emptyList()) }
     var addons by remember { mutableStateOf(loadAddons(prefs)) }
     var watchlist by remember { mutableStateOf(loadSaved(prefs, "watchlist")) }
     var history by remember { mutableStateOf(loadSaved(prefs, "history")) }
@@ -224,7 +255,7 @@ fun MCStreamApp() {
                                     addons = addons.filterNot { it.url == addon.url }; saveAddons(prefs, addons)
                                 }
                             }
-                            item { InfoCard("Compatibility note", "এখন Stremio manifest discovery ও add-on তালিকা সংরক্ষণ আছে। Catalog/stream resource adapters পরবর্তী integration ধাপ। CloudStream ও Nuvio-এর নিজস্ব runtime ছাড়া arbitrary plugin execution সমর্থিত নয়।") }
+                            item { InfoCard("Compatibility note", "Stremio manifest discovery ও HTTPS stream resource lookup যুক্ত। CloudStream ও Nuvio-এর নিজস্ব runtime ছাড়া arbitrary plugin execution সমর্থিত নয়। Add-on-কে অনুমোদিত HTTPS stream URL দিতে হবে।") }
                         }
                         "Library" -> {
                             item { Text("Watchlist", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
@@ -267,7 +298,35 @@ fun MCStreamApp() {
                                     Text("Episodes", color = Accent, fontWeight = FontWeight.Bold)
                                     episodes.forEach { ep -> Text("S${ep.season} · E${ep.number} — ${ep.name}", color = Color.White) }
                                 }
-                                OutlinedTextField(streamUrl, { streamUrl = it }, Modifier.fillMaxWidth(), label = { Text("Authorized direct video URL") })
+                                Divider(color = Color.DarkGray)
+                                Text("Stremio Add-on Stream Search", color = Accent, fontWeight = FontWeight.Bold)
+                                Text("TMDB/TVMaze ID দিয়ে Stremio stream পাওয়া যায় না। Add-on-এর নিজস্ব IMDb বা অন্য Stremio ID এখানে দাও (যেমন tt...)", color = Color.LightGray, fontSize = 12.sp)
+                                OutlinedTextField(stremioId, { stremioId = it }, Modifier.fillMaxWidth(), label = { Text("Stremio content ID (যেমন tt1234567)") })
+                                Button(enabled = addons.isNotEmpty() && stremioId.isNotBlank() && !busy, onClick = {
+                                    scope.launch {
+                                        busy = true; streamResults = emptyList()
+                                        val kind = if (entry.type == "movie") "movie" else "series"
+                                        runCatching { McApi.findStreams(addons, kind, stremioId.trim()) }
+                                            .onSuccess { streamResults = it; status = if (it.isEmpty()) "কোনো HTTPS stream পাওয়া যায়নি। ID/Provider যাচাই করো।" else "${it.size}টি stream পাওয়া গেছে" }
+                                            .onFailure { status = "Stream search error: ${it.message}" }
+                                        busy = false
+                                    }
+                                }) { Icon(Icons.Default.Search, null); Spacer(Modifier.width(6.dp)); Text("Find Streams") }
+                                streamResults.forEach { stream ->
+                                    Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(stream.title, fontWeight = FontWeight.SemiBold)
+                                        Text("Provider: ${stream.addonName}", color = Color.LightGray, fontSize = 12.sp)
+                                        Button(onClick = {
+                                            streamUrl = stream.url
+                                            if (stream.subtitleUrl.isNotBlank()) subtitleUrl = stream.subtitleUrl
+                                            playerTitle = "${entry.title} · ${stream.title}"
+                                            showPlayer = true
+                                            history = (history.filterNot { it.id == entry.id && it.type == entry.type } + entry).takeLast(50)
+                                            saveSaved(prefs, "history", history)
+                                        }) { Icon(Icons.Default.PlayArrow, null); Text("Play") }
+                                    }
+                                }
+                                OutlinedTextField(streamUrl, { streamUrl = it }, Modifier.fillMaxWidth(), label = { Text("অথবা অনুমোদিত direct video URL") })
                                 OutlinedTextField(subtitleUrl, { subtitleUrl = it }, Modifier.fillMaxWidth(), label = { Text("Subtitle URL (.srt / .vtt, optional)") })
                                 Button(enabled = streamUrl.startsWith("https://"), onClick = {
                                     playerTitle = entry.title; showPlayer = true
