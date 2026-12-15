@@ -1,4 +1,4 @@
-name: Build MCStream APK from ZIP
+name: Build MCStream APK 
 
 on:
   workflow_dispatch:
