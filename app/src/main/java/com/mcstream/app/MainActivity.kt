@@ -64,7 +64,22 @@ data class MediaEntry(
 data class EpisodeEntry(val name: String, val season: Int, val number: Int, val summary: String)
 data class AddonEntry(val url: String, val name: String, val addonId: String, val catalogs: String)
 data class StreamEntry(val addonName: String, val title: String, val url: String, val subtitleUrl: String = "")
-data class CloudRepoEntry(val url: String, val name: String, val description: String, val pluginCount: Int, val plugins: List<String>)
+data class CloudPluginEntry(
+    val name: String,
+    val internalName: String = "",
+    val version: String = "",
+    val description: String = "",
+    val tvTypes: String = "",
+    val authors: String = "",
+    val pluginUrl: String = ""
+)
+data class CloudRepoEntry(
+    val url: String,
+    val name: String,
+    val description: String,
+    val pluginCount: Int,
+    val plugins: List<CloudPluginEntry>
+)
 
 private object McApi {
     private suspend fun get(url: String): String = withContext(Dispatchers.IO) {
@@ -141,21 +156,78 @@ private object McApi {
     suspend fun inspectCloudStreamRepo(rawUrl: String): CloudRepoEntry {
         val url = rawUrl.trim()
         require(url.startsWith("https://")) { "নিরাপত্তার জন্য HTTPS repository URL ব্যবহার করো" }
-        val root = JSONObject(get(url))
-        val name = root.optString("name").ifBlank { root.optString("repository").ifBlank { URL(url).host } }
-        val description = root.optString("description").ifBlank { "CloudStream repository metadata" }
-        val candidates = mutableListOf<JSONObject>()
-        val direct = root.optJSONArray("plugins")
-        if (direct != null) for (i in 0 until direct.length()) direct.optJSONObject(i)?.let(candidates::add)
-        val lists = root.optJSONArray("pluginLists")
-        if (lists != null) for (i in 0 until lists.length()) {
-            val item = lists.opt(i)
-            if (item is JSONObject) candidates.add(item)
+
+        fun parsePluginArray(array: JSONArray): List<CloudPluginEntry> =
+            (0 until array.length()).mapNotNull { index ->
+                val obj = array.optJSONObject(index) ?: return@mapNotNull null
+                val name = obj.optString("name")
+                    .ifBlank { obj.optString("pluginName") }
+                    .ifBlank { obj.optString("internalName") }
+                if (name.isBlank()) return@mapNotNull null
+                val tvTypes = obj.optJSONArray("tvTypes")?.let { values ->
+                    (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) }.joinToString(", ")
+                }.orEmpty()
+                val authors = obj.optJSONArray("authors")?.let { values ->
+                    (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) }.joinToString(", ")
+                }.orEmpty()
+                CloudPluginEntry(
+                    name = name,
+                    internalName = obj.optString("internalName"),
+                    version = obj.optString("version"),
+                    description = obj.optString("description"),
+                    tvTypes = tvTypes,
+                    authors = authors,
+                    pluginUrl = obj.optString("url").ifBlank { obj.optString("jarUrl") }
+                )
+            }
+
+        val rootText = get(url)
+        val rootValue = rootText.trim()
+        val plugins = mutableListOf<CloudPluginEntry>()
+        var repoName = URL(url).host
+        var repoDescription = "CloudStream plugin repository"
+
+        if (rootValue.startsWith("[")) {
+            // A plugins.json file is a JSON Array of plugin metadata objects.
+            plugins += parsePluginArray(JSONArray(rootValue))
+            repoName = "CloudStream Plugins"
+        } else {
+            // A repo.json file is a JSON Object, often containing pluginLists URLs.
+            val root = JSONObject(rootValue)
+            repoName = root.optString("name")
+                .ifBlank { root.optString("repository") }
+                .ifBlank { URL(url).host }
+            repoDescription = root.optString("description")
+                .ifBlank { "CloudStream extension repository" }
+
+            root.optJSONArray("plugins")?.let { plugins += parsePluginArray(it) }
+
+            val pluginLists = root.optJSONArray("pluginLists") ?: JSONArray()
+            for (i in 0 until pluginLists.length()) {
+                val item = pluginLists.opt(i)
+                val listUrl = when (item) {
+                    is String -> item
+                    is JSONObject -> item.optString("url")
+                    else -> ""
+                }
+                if (listUrl.isBlank()) continue
+                require(listUrl.startsWith("https://")) { "pluginLists-এর প্রতিটি URL HTTPS হতে হবে" }
+                val listText = get(listUrl).trim()
+                if (listText.startsWith("[")) {
+                    plugins += parsePluginArray(JSONArray(listText))
+                } else {
+                    // Some repositories wrap plugin metadata in an object.
+                    val listObject = JSONObject(listText)
+                    val array = listObject.optJSONArray("plugins") ?: JSONArray()
+                    plugins += parsePluginArray(array)
+                }
+            }
         }
-        val names = candidates.mapNotNull { obj ->
-            obj.optString("name").ifBlank { obj.optString("pluginName") }.takeIf { it.isNotBlank() }
-        }.distinct()
-        return CloudRepoEntry(url, name, description, names.size, names)
+
+        val uniquePlugins = plugins.distinctBy {
+            it.internalName.ifBlank { it.name }.lowercase()
+        }
+        return CloudRepoEntry(url, repoName, repoDescription, uniquePlugins.size, uniquePlugins)
     }
 
     suspend fun findStreams(addons: List<AddonEntry>, contentType: String, contentId: String): List<StreamEntry> {
@@ -290,8 +362,8 @@ fun MCStreamApp() {
                                 item { InfoCard("Stremio support", "বর্তমানে manifest যাচাই ও stream resource lookup আছে। কেবল অনুমোদিত direct HTTPS video URL চালানো যাবে।") }
                             } else {
                                 item { Text("CloudStream Repository Manager", color = Accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
-                                item { Text("HTTPS repo.json URL যোগ করে repository metadata পরীক্ষা করো। এই সংস্করণে plugin code execute বা install করা হয় না।", color = Color.LightGray) }
-                                item { OutlinedTextField(cloudRepoUrl, { cloudRepoUrl = it }, Modifier.fillMaxWidth(), label = { Text("CloudStream repo.json HTTPS URL") }) }
+                                item { Text("HTTPS repo.json অথবা plugins.json URL যোগ করো। Plugin metadata, version, type ও description দেখানো হবে; plugin code execute বা install করা হয় না।", color = Color.LightGray) }
+                                item { OutlinedTextField(cloudRepoUrl, { cloudRepoUrl = it }, Modifier.fillMaxWidth(), label = { Text("CloudStream repo.json / plugins.json HTTPS URL") }) }
                                 item { Button(enabled = cloudRepoUrl.isNotBlank() && !busy, onClick = {
                                     scope.launch {
                                         busy = true
@@ -303,8 +375,32 @@ fun MCStreamApp() {
                                     }
                                 }) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Add Repository") } }
                                 items(cloudRepos) { repo ->
-                                    InfoCard(repo.name, "${repo.description}\nPlugins detected: ${repo.pluginCount}\n${repo.plugins.take(8).joinToString()}\n${repo.url}") {
-                                        cloudRepos = cloudRepos.filterNot { it.url == repo.url }; saveCloudRepos(prefs, cloudRepos)
+                                    Column(
+                                        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(repo.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                        Text(repo.description, color = Color.LightGray, fontSize = 13.sp)
+                                        Text("Plugins: ${repo.pluginCount}", color = Accent, fontWeight = FontWeight.SemiBold)
+                                        repo.plugins.take(30).forEach { plugin ->
+                                            Column(Modifier.fillMaxWidth().background(Page, RoundedCornerShape(10.dp)).padding(10.dp)) {
+                                                Text(plugin.name, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                                val details = buildList {
+                                                    if (plugin.internalName.isNotBlank()) add("ID: ${plugin.internalName}")
+                                                    if (plugin.version.isNotBlank()) add("Version: ${plugin.version}")
+                                                    if (plugin.tvTypes.isNotBlank()) add("Types: ${plugin.tvTypes}")
+                                                    if (plugin.authors.isNotBlank()) add("Authors: ${plugin.authors}")
+                                                    if (plugin.description.isNotBlank()) add(plugin.description)
+                                                }.joinToString("\n")
+                                                if (details.isNotBlank()) Text(details, color = Color.LightGray, fontSize = 12.sp)
+                                            }
+                                        }
+                                        if (repo.plugins.size > 30) Text("আরও ${repo.plugins.size - 30}টি Plugin metadata আছে।", color = Color.LightGray, fontSize = 12.sp)
+                                        Text(repo.url, color = Color.Gray, fontSize = 10.sp)
+                                        OutlinedButton(onClick = {
+                                            cloudRepos = cloudRepos.filterNot { it.url == repo.url }
+                                            saveCloudRepos(prefs, cloudRepos)
+                                        }) { Text("Remove Repository") }
                                     }
                                 }
                                 item { InfoCard("Runtime limitation", "এটি repository metadata reader। CloudStream-এর Kotlin/Java plugin runtime, permission sandbox ও compatibility layer এখনো যুক্ত হয়নি; তাই এখানে plugin চালানো বা ডাউনলোড করে execute করা হয় না।") }
@@ -497,19 +593,49 @@ private fun saveAddons(prefs: android.content.SharedPreferences, list: List<Addo
 
 private fun loadCloudRepos(prefs: android.content.SharedPreferences): List<CloudRepoEntry> = runCatching {
     val array = JSONArray(prefs.getString("cloudstream_repos", "[]"))
-    (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { obj ->
-        val pluginsJson = obj.optJSONArray("plugins") ?: JSONArray()
-        CloudRepoEntry(obj.optString("url"), obj.optString("name"), obj.optString("description"), obj.optInt("pluginCount"),
-            (0 until pluginsJson.length()).mapNotNull { pluginsJson.optString(it).takeIf(String::isNotBlank) })
-    } }
+    (0 until array.length()).mapNotNull { i ->
+        val obj = array.optJSONObject(i) ?: return@mapNotNull null
+        val pluginArray = obj.optJSONArray("plugins") ?: JSONArray()
+        val plugins = (0 until pluginArray.length()).mapNotNull { j ->
+            val plugin = pluginArray.optJSONObject(j) ?: return@mapNotNull null
+            CloudPluginEntry(
+                name = plugin.optString("name"),
+                internalName = plugin.optString("internalName"),
+                version = plugin.optString("version"),
+                description = plugin.optString("description"),
+                tvTypes = plugin.optString("tvTypes"),
+                authors = plugin.optString("authors"),
+                pluginUrl = plugin.optString("pluginUrl")
+            )
+        }
+        CloudRepoEntry(
+            obj.optString("url"), obj.optString("name"), obj.optString("description"),
+            obj.optInt("pluginCount"), plugins
+        )
+    }
 }.getOrDefault(emptyList())
 
 private fun saveCloudRepos(prefs: android.content.SharedPreferences, repos: List<CloudRepoEntry>) {
     val array = JSONArray()
     repos.forEach { repo ->
-        val plugins = JSONArray().apply { repo.plugins.forEach { put(it) } }
-        array.put(JSONObject().put("url", repo.url).put("name", repo.name).put("description", repo.description)
-            .put("pluginCount", repo.pluginCount).put("plugins", plugins))
+        val plugins = JSONArray().apply {
+            repo.plugins.forEach { plugin ->
+                put(JSONObject()
+                    .put("name", plugin.name)
+                    .put("internalName", plugin.internalName)
+                    .put("version", plugin.version)
+                    .put("description", plugin.description)
+                    .put("tvTypes", plugin.tvTypes)
+                    .put("authors", plugin.authors)
+                    .put("pluginUrl", plugin.pluginUrl))
+            }
+        }
+        array.put(JSONObject()
+            .put("url", repo.url)
+            .put("name", repo.name)
+            .put("description", repo.description)
+            .put("pluginCount", repo.pluginCount)
+            .put("plugins", plugins))
     }
     prefs.edit().putString("cloudstream_repos", array.toString()).apply()
 }
