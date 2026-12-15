@@ -23,36 +23,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
 
           if [ "${#zips[@]}" -eq 0 ]; then
-            echo "No project ZIP found in repository root."
+            echo "No project ZIP found in the repository root."
             exit 1
           fi
 
           if [ "${#zips[@]}" -gt 1 ]; then
-            echo "More than one ZIP found. Keep only one."
-            printf '%s\\n' "${zips[@]}"
+            echo "More than one ZIP found. Keep only one project ZIP in the repository root."
+            printf '%s\n' "${zips[@]}"
             exit 1
           fi
 
-          mkdir -p "$RUNNER_TEMP/mcstream-project"
-          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/mcstream-project"
+          extract_dir="$RUNNER_TEMP/mcstream-project"
+          mkdir -p "$extract_dir"
+          unzip -q "${zips[0]}" -d "$extract_dir"
 
-          project_dir="$(find "$RUNNER_TEMP/mcstream-project" -type f -name settings.gradle.kts -printf '%h\\n' -quit)"
+          app_gradle="$(find "$extract_dir" -type f \\( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \\) -print -quit)"
 
-          if [ -z "$project_dir" ]; then
-            echo "Could not find settings.gradle.kts."
+          if [ -z "$app_gradle" ]; then
+            echo "Could not find app/build.gradle or app/build.gradle.kts inside the ZIP."
             exit 1
           fi
 
-          for required in build.gradle.kts app/build.gradle.kts app/src/main/AndroidManifest.xml; do
-            if [ ! -f "$project_dir/$required" ]; then
-              echo "Missing required file: $required"
-              exit 1
-            fi
-          done
+          project_dir="$(dirname "$(dirname "$app_gradle")")"
 
+          if [ ! -f "$project_dir/settings.gradle" ] && [ ! -f "$project_dir/settings.gradle.kts" ]; then
+            echo "Could not find settings.gradle or settings.gradle.kts beside the app folder."
+            echo "Detected app module at: $app_gradle"
+            exit 1
+          fi
+
+          if [ ! -f "$project_dir/app/src/main/AndroidManifest.xml" ]; then
+            echo "Missing app/src/main/AndroidManifest.xml."
+            exit 1
+          fi
+
+          if [ ! -f "$project_dir/build.gradle" ] && [ ! -f "$project_dir/build.gradle.kts" ]; then
+            echo "Warning: root build.gradle(.kts) not found; continuing because some projects configure plugins in settings."
+          fi
+
+          echo "Android project root: $project_dir"
           rsync -a --exclude='.git/' --exclude='.github/' "$project_dir/" "$GITHUB_WORKSPACE/"
 
       - name: Set up Java 17
