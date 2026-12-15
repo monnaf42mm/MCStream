@@ -1,0 +1,383 @@
+package com.mcstream.app
+
+import android.app.DownloadManager
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+private val Page = Color(0xFF08090D)
+private val Panel = Color(0xFF171923)
+private val Accent = Color(0xFFB8C5FF)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MCStreamApp() }
+    }
+}
+
+data class MediaEntry(
+    val id: String,
+    val title: String,
+    val overview: String = "",
+    val poster: String = "",
+    val type: String = "series",
+    val year: String = ""
+)
+
+data class EpisodeEntry(val name: String, val season: Int, val number: Int, val summary: String)
+data class AddonEntry(val url: String, val name: String, val addonId: String, val catalogs: String)
+
+private object McApi {
+    private suspend fun get(url: String): String = withContext(Dispatchers.IO) {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 12000
+            readTimeout = 15000
+            setRequestProperty("User-Agent", "MCStream-Android/1.1")
+        }
+        try {
+            if (connection.responseCode !in 200..299) error("HTTP ${connection.responseCode}")
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } finally { connection.disconnect() }
+    }
+
+    suspend fun searchShows(query: String): List<MediaEntry> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val array = JSONArray(get("https://api.tvmaze.com/search/shows?q=$encoded"))
+        return (0 until array.length()).mapNotNull { i ->
+            val show = array.optJSONObject(i)?.optJSONObject("show") ?: return@mapNotNull null
+            MediaEntry(
+                id = show.optString("id"), title = show.optString("name"),
+                overview = cleanHtml(show.optString("summary")),
+                poster = show.optJSONObject("image")?.optString("medium", "") ?: "",
+                type = "series", year = show.optString("premiered").take(4)
+            )
+        }
+    }
+
+    suspend fun popularShows(): List<MediaEntry> {
+        val array = JSONArray(get("https://api.tvmaze.com/shows?page=0"))
+        return (0 until minOf(array.length(), 30)).mapNotNull { i ->
+            val show = array.optJSONObject(i) ?: return@mapNotNull null
+            MediaEntry(show.optString("id"), show.optString("name"), cleanHtml(show.optString("summary")),
+                show.optJSONObject("image")?.optString("medium", "") ?: "", "series", show.optString("premiered").take(4))
+        }
+    }
+
+    suspend fun episodes(showId: String): List<EpisodeEntry> {
+        val array = JSONArray(get("https://api.tvmaze.com/shows/$showId/episodes"))
+        return (0 until array.length()).mapNotNull { i ->
+            val ep = array.optJSONObject(i) ?: return@mapNotNull null
+            EpisodeEntry(ep.optString("name"), ep.optInt("season"), ep.optInt("number"), cleanHtml(ep.optString("summary")))
+        }
+    }
+
+    suspend fun searchMovies(query: String, apiKey: String): List<MediaEntry> {
+        if (apiKey.isBlank()) return emptyList()
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val json = JSONObject(get("https://api.themoviedb.org/3/search/movie?api_key=${URLEncoder.encode(apiKey, "UTF-8")}&query=$encoded"))
+        val array = json.optJSONArray("results") ?: JSONArray()
+        return (0 until array.length()).mapNotNull { i ->
+            val movie = array.optJSONObject(i) ?: return@mapNotNull null
+            MediaEntry(movie.optString("id"), movie.optString("title"), movie.optString("overview"),
+                movie.optString("poster_path").takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w342$it" } ?: "",
+                "movie", movie.optString("release_date").take(4))
+        }
+    }
+
+    suspend fun installStremioAddon(rawUrl: String): AddonEntry {
+        val base = rawUrl.trim().removeSuffix("/")
+        require(base.startsWith("https://")) { "নিরাপত্তার জন্য HTTPS Add-on URL ব্যবহার করো" }
+        val manifest = JSONObject(get("$base/manifest.json"))
+        val catalogs = manifest.optJSONArray("catalogs") ?: JSONArray()
+        val names = (0 until catalogs.length()).mapNotNull { catalogs.optJSONObject(it)?.optString("name") }
+        return AddonEntry(base, manifest.optString("name", "Stremio Add-on"), manifest.optString("id"), names.joinToString())
+    }
+
+    private fun cleanHtml(value: String): String = value.replace(Regex("<[^>]*>"), " ").replace("&nbsp;", " ").replace("&amp;", "&").trim()
+}
+
+@Composable
+fun MCStreamApp() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("mcstream", Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
+    var tab by remember { mutableStateOf("Home") }
+    var query by remember { mutableStateOf("") }
+    var tmdbKey by remember { mutableStateOf(prefs.getString("tmdb_key", "") ?: "") }
+    var items by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var selected by remember { mutableStateOf<MediaEntry?>(null) }
+    var episodes by remember { mutableStateOf<List<EpisodeEntry>>(emptyList()) }
+    var status by remember { mutableStateOf("TVMaze API সংযুক্ত — সিরিজ ক্যাটালগ প্রস্তুত") }
+    var busy by remember { mutableStateOf(false) }
+    var streamUrl by remember { mutableStateOf("") }
+    var subtitleUrl by remember { mutableStateOf("") }
+    var playerTitle by remember { mutableStateOf("") }
+    var showPlayer by remember { mutableStateOf(false) }
+    var addonUrl by remember { mutableStateOf("") }
+    var addons by remember { mutableStateOf(loadAddons(prefs)) }
+    var watchlist by remember { mutableStateOf(loadSaved(prefs, "watchlist")) }
+    var history by remember { mutableStateOf(loadSaved(prefs, "history")) }
+
+    LaunchedEffect(tab) {
+        if (tab == "Home" && items.isEmpty()) {
+            busy = true
+            runCatching { McApi.popularShows() }.onSuccess { items = it; status = "TVMaze থেকে জনপ্রিয় সিরিজ লোড হয়েছে" }
+                .onFailure { status = "API error: ${it.message}" }
+            busy = false
+        }
+    }
+
+    MaterialTheme(colorScheme = darkColorScheme(background = Page, surface = Panel, primary = Accent, onBackground = Color.White, onSurface = Color.White)) {
+        if (showPlayer) {
+            PlayerScreen(title = playerTitle, url = streamUrl, subtitleUrl = subtitleUrl,
+                onSubtitleChange = { subtitleUrl = it }, onClose = { showPlayer = false })
+        } else {
+            Scaffold(containerColor = Page, bottomBar = {
+                NavigationBar(containerColor = Panel) {
+                    listOf("Home" to Icons.Default.Home, "Search" to Icons.Default.Search,
+                        "Series" to Icons.Default.LiveTv, "Extensions" to Icons.Default.Extension,
+                        "Library" to Icons.Default.VideoLibrary, "Settings" to Icons.Default.Settings).forEach { (name, icon) ->
+                        NavigationBarItem(selected = tab == name, onClick = { tab = name }, icon = { Icon(icon, null) },
+                            label = { Text(name, fontSize = 9.sp) })
+                    }
+                }
+            }) { padding ->
+                LazyColumn(Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("MCStream", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                            Text("v1.1", color = Accent)
+                        }
+                    }
+                    item { Text(status, color = Color.LightGray, fontSize = 12.sp) }
+                    when (tab) {
+                        "Search" -> {
+                            item {
+                                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("Movie বা Series খুঁজুন") }, trailingIcon = {
+                                    IconButton(enabled = !busy && query.isNotBlank(), onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            runCatching { McApi.searchShows(query) + McApi.searchMovies(query, tmdbKey) }
+                                                .onSuccess { items = it; status = "${it.size}টি ফলাফল পাওয়া গেছে" }
+                                                .onFailure { status = "Search error: ${it.message}" }
+                                            busy = false
+                                        }
+                                    }) { Icon(Icons.Default.Search, null) }
+                                })
+                            }
+                            item { Text("সিরিজ: TVMaze · মুভি: TMDB API key প্রয়োজন", color = Color.Gray, fontSize = 12.sp) }
+                        }
+                        "Home", "Series" -> item { Text(if (tab == "Home") "Discover Series" else "Series Catalog", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                        "Extensions" -> {
+                            item { Text("Add-on Manager", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                            item { Text("Stremio-compatible HTTPS manifest URL যোগ করো।", color = Color.LightGray) }
+                            item { OutlinedTextField(addonUrl, { addonUrl = it }, Modifier.fillMaxWidth(), label = { Text("https://example.com/manifest.json-এর base URL") }) }
+                            item { Button(enabled = addonUrl.isNotBlank() && !busy, onClick = {
+                                scope.launch {
+                                    busy = true
+                                    runCatching { McApi.installStremioAddon(addonUrl) }.onSuccess { addon ->
+                                        addons = addons.filterNot { it.url == addon.url } + addon
+                                        saveAddons(prefs, addons); addonUrl = ""; status = "${addon.name} ইনস্টল হয়েছে"
+                                    }.onFailure { status = "Add-on install ব্যর্থ: ${it.message}" }
+                                    busy = false
+                                }
+                            }) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Install Add-on") } }
+                            items(addons) { addon ->
+                                InfoCard(addon.name, "ID: ${addon.addonId}\nCatalogs: ${addon.catalogs.ifBlank { "manifest পাওয়া গেছে; catalog নেই" }}\n${addon.url}") {
+                                    addons = addons.filterNot { it.url == addon.url }; saveAddons(prefs, addons)
+                                }
+                            }
+                            item { InfoCard("Compatibility note", "এখন Stremio manifest discovery ও add-on তালিকা সংরক্ষণ আছে। Catalog/stream resource adapters পরবর্তী integration ধাপ। CloudStream ও Nuvio-এর নিজস্ব runtime ছাড়া arbitrary plugin execution সমর্থিত নয়।") }
+                        }
+                        "Library" -> {
+                            item { Text("Watchlist", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                            items(watchlist) { saved -> MediaRow(saved, onClick = { selected = saved; loadEpisodes(saved, scope, { episodes = it }, { status = it }) }) }
+                            item { Text("Watch History", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                            items(history) { saved -> MediaRow(saved, onClick = { selected = saved; loadEpisodes(saved, scope, { episodes = it }, { status = it }) }) }
+                        }
+                        "Settings" -> {
+                            item { Text("Settings", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                            item { OutlinedTextField(tmdbKey, { tmdbKey = it; prefs.edit().putString("tmdb_key", it).apply() }, Modifier.fillMaxWidth(), label = { Text("TMDB API key (optional)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
+                            item { InfoCard("Content API", "TVMaze API: সিরিজ সার্চ, জনপ্রিয় সিরিজ ও এপিসোড। TMDB API key দিলে Movie search চালু হবে।") }
+                            item { InfoCard("Player & Subtitles", "Media3 ExoPlayer · MP4, HLS এবং DASH (সোর্স সমর্থন করলে)। SRT/VTT/WebVTT সাবটাইটেল URL দেওয়া যাবে।") }
+                            item { InfoCard("Downloads", "শুধু সরাসরি ডাউনলোড অনুমোদিত মিডিয়া URL-এর জন্য Android Download Manager ব্যবহার করা হয়।") }
+                            item { InfoCard("Privacy", "কোনো অ্যাকাউন্ট/ট্র্যাকিং ব্যাকএন্ড নেই। API key এই ডিভাইসের SharedPreferences-এ রাখা হয়।") }
+                        }
+                    }
+                    if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    if (tab == "Home" || tab == "Search" || tab == "Series") {
+                        items(items) { entry -> MediaRow(entry,
+                            onClick = {
+                                selected = entry
+                                if (entry.type == "series") loadEpisodes(entry, scope, { episodes = it }, { status = it })
+                                else episodes = emptyList()
+                            }) }
+                    }
+                    selected?.let { entry ->
+                        item {
+                            Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(entry.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                Text("${entry.type.uppercase()} · ${entry.year}", color = Accent)
+                                Text(entry.overview.ifBlank { "বর্ণনা পাওয়া যায়নি" }, color = Color.LightGray)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        watchlist = if (watchlist.any { it.id == entry.id && it.type == entry.type }) watchlist.filterNot { it.id == entry.id && it.type == entry.type } else watchlist + entry
+                                        saveSaved(prefs, "watchlist", watchlist)
+                                    }) { Text(if (watchlist.any { it.id == entry.id && it.type == entry.type }) "Saved ✓" else "Watchlist +") }
+                                    OutlinedButton(onClick = { streamUrl = ""; playerTitle = entry.title; showPlayer = true }) { Text("Open Player") }
+                                }
+                                if (entry.type == "series") {
+                                    Text("Episodes", color = Accent, fontWeight = FontWeight.Bold)
+                                    episodes.forEach { ep -> Text("S${ep.season} · E${ep.number} — ${ep.name}", color = Color.White) }
+                                }
+                                OutlinedTextField(streamUrl, { streamUrl = it }, Modifier.fillMaxWidth(), label = { Text("Authorized direct video URL") })
+                                OutlinedTextField(subtitleUrl, { subtitleUrl = it }, Modifier.fillMaxWidth(), label = { Text("Subtitle URL (.srt / .vtt, optional)") })
+                                Button(enabled = streamUrl.startsWith("https://"), onClick = {
+                                    playerTitle = entry.title; showPlayer = true
+                                    history = (history.filterNot { it.id == entry.id && it.type == entry.type } + entry).takeLast(50)
+                                    saveSaved(prefs, "history", history)
+                                }) { Icon(Icons.Default.PlayArrow, null); Text("Play authorized stream") }
+                                OutlinedButton(enabled = streamUrl.startsWith("https://"), onClick = { enqueueDownload(context, streamUrl, entry.title); status = "ডাউনলোড কিউতে যোগ হয়েছে" }) {
+                                    Icon(Icons.Default.Download, null); Text("Download")
+                                }
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(18.dp)) }
+                }
+            }
+        }
+    }
+}
+
+private fun loadEpisodes(entry: MediaEntry, scope: kotlinx.coroutines.CoroutineScope, onResult: (List<EpisodeEntry>) -> Unit, onStatus: (String) -> Unit) {
+    if (entry.type != "series") return
+    scope.launch {
+        runCatching { McApi.episodes(entry.id) }.onSuccess { onResult(it); onStatus("${it.size}টি episode লোড হয়েছে") }
+            .onFailure { onStatus("Episode API error: ${it.message}") }
+    }
+}
+
+@Composable
+private fun MediaRow(entry: MediaEntry, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).clickable { onClick() }.padding(14.dp)) {
+        Text(entry.title, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+        Text("${entry.type.uppercase()} · ${entry.year}", color = Accent, fontSize = 11.sp)
+        if (entry.overview.isNotBlank()) Text(entry.overview.take(180), color = Color.LightGray, fontSize = 13.sp)
+        Text("Details খুলতে চাপুন", color = Accent, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun InfoCard(title: String, detail: String, onRemove: (() -> Unit)? = null) {
+    Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)).padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+            if (onRemove != null) IconButton(onClick = onRemove) { Icon(Icons.Default.Delete, "Remove") }
+        }
+        Text(detail, color = Color(0xFFAAAEBB), fontSize = 13.sp, lineHeight = 19.sp)
+    }
+}
+
+@Composable
+private fun PlayerScreen(title: String, url: String, subtitleUrl: String, onSubtitleChange: (String) -> Unit, onClose: () -> Unit) {
+    val context = LocalContext.current
+    var subtitleInput by remember(subtitleUrl) { mutableStateOf(subtitleUrl) }
+    var playerError by remember { mutableStateOf("") }
+    val player = remember {
+        ExoPlayer.Builder(context).build()
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(url, subtitleUrl) {
+        if (url.startsWith("https://")) {
+            val builder = MediaItem.Builder().setUri(url)
+            if (subtitleUrl.startsWith("https://")) {
+                val mime = if (subtitleUrl.substringBefore('?').endsWith(".vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
+                builder.setSubtitleConfigurations(listOf(MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl)).setMimeType(mime).setLanguage("und").setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()))
+            }
+            player.setMediaItem(builder.build()); player.prepare(); player.playWhenReady = true
+            playerError = ""
+        } else playerError = "প্রথমে Details থেকে অনুমোদিত HTTPS video URL দিন।"
+    }
+    Column(Modifier.fillMaxSize().background(Page).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) { Icon(Icons.Default.ArrowBack, null) }
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        }
+        AndroidView(factory = { ctx -> PlayerView(ctx).apply { this.player = player; layoutParams = FrameLayout.LayoutParams(-1, -1) } }, modifier = Modifier.fillMaxWidth().weight(1f))
+        if (playerError.isNotBlank()) Text(playerError, color = Color.Yellow)
+        OutlinedTextField(subtitleInput, { subtitleInput = it }, Modifier.fillMaxWidth(), label = { Text("Subtitle URL (.srt / .vtt)") })
+        Button(onClick = { onSubtitleChange(subtitleInput) }, modifier = Modifier.fillMaxWidth()) { Text("Apply subtitle") }
+        Text("Player: Media3 ExoPlayer · HLS / DASH / MP4 (source-dependent)", color = Color.LightGray, fontSize = 11.sp)
+    }
+}
+
+private fun enqueueDownload(context: Context, url: String, title: String) {
+    if (!url.startsWith("https://")) return
+    val request = DownloadManager.Request(Uri.parse(url))
+        .setTitle(title.ifBlank { "MCStream download" })
+        .setDescription("MCStream authorized media download")
+        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        .setAllowedOverMetered(true).setAllowedOverRoaming(false)
+    val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    manager.enqueue(request)
+}
+
+private fun loadSaved(prefs: android.content.SharedPreferences, key: String): List<MediaEntry> = runCatching {
+    val array = JSONArray(prefs.getString(key, "[]"))
+    (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { MediaEntry(it.optString("id"), it.optString("title"), it.optString("overview"), it.optString("poster"), it.optString("type"), it.optString("year")) } }
+}.getOrDefault(emptyList())
+
+private fun saveSaved(prefs: android.content.SharedPreferences, key: String, list: List<MediaEntry>) {
+    val array = JSONArray()
+    list.forEach { array.put(JSONObject().put("id", it.id).put("title", it.title).put("overview", it.overview).put("poster", it.poster).put("type", it.type).put("year", it.year)) }
+    prefs.edit().putString(key, array.toString()).apply()
+}
+
+private fun loadAddons(prefs: android.content.SharedPreferences): List<AddonEntry> = runCatching {
+    val array = JSONArray(prefs.getString("addons", "[]"))
+    (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { AddonEntry(it.optString("url"), it.optString("name"), it.optString("id"), it.optString("catalogs")) } }
+}.getOrDefault(emptyList())
+
+private fun saveAddons(prefs: android.content.SharedPreferences, list: List<AddonEntry>) {
+    val array = JSONArray()
+    list.forEach { array.put(JSONObject().put("url", it.url).put("name", it.name).put("id", it.addonId).put("catalogs", it.catalogs)) }
+    prefs.edit().putString("addons", array.toString()).apply()
+}
