@@ -1,11 +1,13 @@
-
-name: MCStream Android APK Build
+name: Build MCStream APK from ZIP
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+    paths:
+      - '**.zip'
+      - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
@@ -13,60 +15,59 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and Extract ZIP
+      - name: Find and extract Android project ZIP
+        shell: bash
         run: |
-          mkdir -p source
-
-          ZIP_FILE=$(find . -type f -iname "*.zip" \
-            ! -path "./.git/*" | head -n 1)
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ZIP file not found!"
+          set -euo pipefail
+          mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "No project ZIP found in the repository root. Upload the MCStream project ZIP to the root."
             exit 1
           fi
-
-          echo "Found: $ZIP_FILE"
-          unzip -t "$ZIP_FILE"
-          unzip -o "$ZIP_FILE" -d source
-
-      - name: Find Android Project
-        run: |
-          PROJECT_DIR=$(find source -type f \
-            -name settings.gradle.kts \
-            -printf '%h\n' | head -n 1)
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "Android project not found!"
+          if [ "${#zips[@]}" -gt 1 ]; then
+            echo "More than one ZIP found in the repository root. Keep only one Android project ZIP, or edit this workflow to select one by name."
+            printf '%s\n' "${zips[@]}"
             exit 1
           fi
+          mkdir -p "$RUNNER_TEMP/mcstream-project"
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/mcstream-project"
+          project_dir="$(find "$RUNNER_TEMP/mcstream-project" -type f -name settings.gradle.kts -printf '%h\n' -quit)"
+          if [ -z "$project_dir" ]; then
+            echo "Could not find settings.gradle.kts inside the ZIP. Make sure the ZIP contains the Android project."
+            exit 1
+          fi
+          for required in build.gradle.kts app/build.gradle.kts app/src/main/AndroidManifest.xml; do
+            if [ ! -f "$project_dir/$required" ]; then
+              echo "Missing required project file: $required"
+              exit 1
+            fi
+          done
+          rsync -a --exclude='.git/' --exclude='.github/' "$project_dir/" "$GITHUB_WORKSPACE/"
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Project: $PROJECT_DIR"
-
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
-        run: |
-          cd "$PROJECT_DIR"
-          gradle --no-daemon assembleDebug
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MCStream-APK
-          path: source/**/build/outputs/apk/debug/*.apk
+          name: MCStream-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
