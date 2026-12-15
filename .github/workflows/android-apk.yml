@@ -1,4 +1,4 @@
-name: Build MCStream APK 
+name: Build MCStream APK from ZIP
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
     branches:
       - main
     paths:
-      - '**.zip'
+      - '*.zip'
       - '.github/workflows/android-apk.yml'
 
 permissions:
@@ -24,48 +24,52 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+          mapfile -t zips < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' -print)
+          valid_zips=()
 
-          if [ "${#zips[@]}" -eq 0 ]; then
-            echo "No project ZIP found in the repository root."
+          for zip_file in "${zips[@]}"; do
+            if unzip -Z1 "$zip_file" | grep -Eq '(^|/)app/build\.gradle(\.kts)?$' \
+              && unzip -Z1 "$zip_file" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
+              valid_zips+=("$zip_file")
+            fi
+          done
+
+          if [ "${#valid_zips[@]}" -eq 0 ]; then
+            echo "::error::No ZIP containing both app/build.gradle(.kts) and settings.gradle(.kts) was found in the repository root."
             exit 1
           fi
 
-          if [ "${#zips[@]}" -gt 1 ]; then
-            echo "More than one ZIP found. Keep only one project ZIP in the repository root."
-            printf '%s\n' "${zips[@]}"
+          if [ "${#valid_zips[@]}" -gt 1 ]; then
+            echo "::error::More than one Android project ZIP was found. Keep only one valid Android project ZIP in the repository root."
+            printf '%s\n' "${valid_zips[@]}"
             exit 1
           fi
 
           extract_dir="$RUNNER_TEMP/mcstream-project"
           mkdir -p "$extract_dir"
-          unzip -q "${zips[0]}" -d "$extract_dir"
+          unzip -q "${valid_zips[0]}" -d "$extract_dir"
 
-          app_gradle="$(find "$extract_dir" -type f \\( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \\) -print -quit)"
+          app_gradle="$(find "$extract_dir" -type f \( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \) -print -quit)"
 
           if [ -z "$app_gradle" ]; then
-            echo "Could not find app/build.gradle or app/build.gradle.kts inside the ZIP."
+            echo "::error::Could not locate the extracted app Gradle file."
             exit 1
           fi
 
           project_dir="$(dirname "$(dirname "$app_gradle")")"
 
           if [ ! -f "$project_dir/settings.gradle" ] && [ ! -f "$project_dir/settings.gradle.kts" ]; then
-            echo "Could not find settings.gradle or settings.gradle.kts beside the app folder."
-            echo "Detected app module at: $app_gradle"
+            echo "::error::Could not find settings.gradle or settings.gradle.kts beside the app module."
             exit 1
           fi
 
           if [ ! -f "$project_dir/app/src/main/AndroidManifest.xml" ]; then
-            echo "Missing app/src/main/AndroidManifest.xml."
+            echo "::error::Missing app/src/main/AndroidManifest.xml."
             exit 1
           fi
 
-          if [ ! -f "$project_dir/build.gradle" ] && [ ! -f "$project_dir/build.gradle.kts" ]; then
-            echo "Warning: root build.gradle(.kts) not found; continuing because some projects configure plugins in settings."
-          fi
-
-          echo "Android project root: $project_dir"
+          echo "Using ZIP: ${valid_zips[0]}"
+          echo "Detected Android project root: $project_dir"
           rsync -a --exclude='.git/' --exclude='.github/' "$project_dir/" "$GITHUB_WORKSPACE/"
 
       - name: Set up Java 17
@@ -76,8 +80,15 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -86,6 +97,13 @@ jobs:
 
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCStream-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
       - name: Publish APK as GitHub Release asset
         uses: softprops/action-gh-release@v2
