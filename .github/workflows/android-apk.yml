@@ -15,6 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,6 +26,7 @@ jobs:
           set -euo pipefail
 
           mapfile -t zips < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' -print)
+
           valid_zips=()
 
           for zip_file in "${zips[@]}"; do
@@ -35,41 +37,41 @@ jobs:
           done
 
           if [ "${#valid_zips[@]}" -eq 0 ]; then
-            echo "::error::No ZIP containing both app/build.gradle(.kts) and settings.gradle(.kts) was found in the repository root."
+            echo "::error::No valid Android project ZIP found."
             exit 1
           fi
 
           if [ "${#valid_zips[@]}" -gt 1 ]; then
-            echo "::error::More than one Android project ZIP was found. Keep only one valid Android project ZIP in the repository root."
-            printf '%s\n' "${valid_zips[@]}"
+            echo "::error::Multiple valid ZIP files found."
             exit 1
           fi
 
           extract_dir="$RUNNER_TEMP/mcstream-project"
           mkdir -p "$extract_dir"
+
           unzip -q "${valid_zips[0]}" -d "$extract_dir"
 
           app_gradle="$(find "$extract_dir" -type f \( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \) -print -quit)"
 
           if [ -z "$app_gradle" ]; then
-            echo "::error::Could not locate the extracted app Gradle file."
+            echo "::error::App Gradle file not found."
             exit 1
           fi
 
           project_dir="$(dirname "$(dirname "$app_gradle")")"
 
           if [ ! -f "$project_dir/settings.gradle" ] && [ ! -f "$project_dir/settings.gradle.kts" ]; then
-            echo "::error::Could not find settings.gradle or settings.gradle.kts beside the app module."
+            echo "::error::Settings Gradle file not found."
             exit 1
           fi
 
           if [ ! -f "$project_dir/app/src/main/AndroidManifest.xml" ]; then
-            echo "::error::Missing app/src/main/AndroidManifest.xml."
+            echo "::error::AndroidManifest.xml not found."
             exit 1
           fi
 
-          echo "Using ZIP: ${valid_zips[0]}"
-          echo "Detected Android project root: $project_dir"
+          echo "Project directory: $project_dir"
+
           rsync -a --exclude='.git/' --exclude='.github/' "$project_dir/" "$GITHUB_WORKSPACE/"
 
       - name: Set up Java 17
@@ -82,13 +84,11 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK packages
-        shell: bash
         run: |
-          set -euo pipefail
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+            "platforms;android-36" \
+            "build-tools;36.0.0"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
