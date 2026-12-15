@@ -64,6 +64,7 @@ data class MediaEntry(
 data class EpisodeEntry(val name: String, val season: Int, val number: Int, val summary: String)
 data class AddonEntry(val url: String, val name: String, val addonId: String, val catalogs: String)
 data class StreamEntry(val addonName: String, val title: String, val url: String, val subtitleUrl: String = "")
+data class CloudRepoEntry(val url: String, val name: String, val description: String, val pluginCount: Int, val plugins: List<String>)
 
 private object McApi {
     private suspend fun get(url: String): String = withContext(Dispatchers.IO) {
@@ -137,6 +138,26 @@ private object McApi {
         return AddonEntry(base, manifest.optString("name", "Stremio Add-on"), manifest.optString("id"), names.joinToString())
     }
 
+    suspend fun inspectCloudStreamRepo(rawUrl: String): CloudRepoEntry {
+        val url = rawUrl.trim()
+        require(url.startsWith("https://")) { "নিরাপত্তার জন্য HTTPS repository URL ব্যবহার করো" }
+        val root = JSONObject(get(url))
+        val name = root.optString("name").ifBlank { root.optString("repository").ifBlank { URL(url).host } }
+        val description = root.optString("description").ifBlank { "CloudStream repository metadata" }
+        val candidates = mutableListOf<JSONObject>()
+        val direct = root.optJSONArray("plugins")
+        if (direct != null) for (i in 0 until direct.length()) direct.optJSONObject(i)?.let(candidates::add)
+        val lists = root.optJSONArray("pluginLists")
+        if (lists != null) for (i in 0 until lists.length()) {
+            val item = lists.opt(i)
+            if (item is JSONObject) candidates.add(item)
+        }
+        val names = candidates.mapNotNull { obj ->
+            obj.optString("name").ifBlank { obj.optString("pluginName") }.takeIf { it.isNotBlank() }
+        }.distinct()
+        return CloudRepoEntry(url, name, description, names.size, names)
+    }
+
     suspend fun findStreams(addons: List<AddonEntry>, contentType: String, contentId: String): List<StreamEntry> {
         require(contentType == "movie" || contentType == "series")
         require(contentId.matches(Regex("[A-Za-z0-9._:-]{2,180}"))) { "Stremio ID সঠিক নয়" }
@@ -183,6 +204,9 @@ fun MCStreamApp() {
     var stremioId by remember { mutableStateOf("") }
     var streamResults by remember { mutableStateOf<List<StreamEntry>>(emptyList()) }
     var addons by remember { mutableStateOf(loadAddons(prefs)) }
+    var extensionManager by remember { mutableStateOf("Stremio") }
+    var cloudRepoUrl by remember { mutableStateOf("") }
+    var cloudRepos by remember { mutableStateOf(loadCloudRepos(prefs)) }
     var watchlist by remember { mutableStateOf(loadSaved(prefs, "watchlist")) }
     var history by remember { mutableStateOf(loadSaved(prefs, "history")) }
 
@@ -237,25 +261,54 @@ fun MCStreamApp() {
                         }
                         "Home", "Series" -> item { Text(if (tab == "Home") "Discover Series" else "Series Catalog", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                         "Extensions" -> {
-                            item { Text("Add-on Manager", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
-                            item { Text("Stremio-compatible HTTPS manifest URL যোগ করো।", color = Color.LightGray) }
-                            item { OutlinedTextField(addonUrl, { addonUrl = it }, Modifier.fillMaxWidth(), label = { Text("https://example.com/manifest.json-এর base URL") }) }
-                            item { Button(enabled = addonUrl.isNotBlank() && !busy, onClick = {
-                                scope.launch {
-                                    busy = true
-                                    runCatching { McApi.installStremioAddon(addonUrl) }.onSuccess { addon ->
-                                        addons = addons.filterNot { it.url == addon.url } + addon
-                                        saveAddons(prefs, addons); addonUrl = ""; status = "${addon.name} ইনস্টল হয়েছে"
-                                    }.onFailure { status = "Add-on install ব্যর্থ: ${it.message}" }
-                                    busy = false
-                                }
-                            }) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Install Add-on") } }
-                            items(addons) { addon ->
-                                InfoCard(addon.name, "ID: ${addon.addonId}\nCatalogs: ${addon.catalogs.ifBlank { "manifest পাওয়া গেছে; catalog নেই" }}\n${addon.url}") {
-                                    addons = addons.filterNot { it.url == addon.url }; saveAddons(prefs, addons)
+                            item { Text("Extension Managers", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                            item {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(selected = extensionManager == "Stremio", onClick = { extensionManager = "Stremio" }, label = { Text("Stremio") })
+                                    FilterChip(selected = extensionManager == "CloudStream", onClick = { extensionManager = "CloudStream" }, label = { Text("CloudStream") })
                                 }
                             }
-                            item { InfoCard("Compatibility note", "Stremio manifest discovery ও HTTPS stream resource lookup যুক্ত। CloudStream ও Nuvio-এর নিজস্ব runtime ছাড়া arbitrary plugin execution সমর্থিত নয়। Add-on-কে অনুমোদিত HTTPS stream URL দিতে হবে।") }
+                            if (extensionManager == "Stremio") {
+                                item { Text("Stremio Add-on Manager", color = Accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
+                                item { Text("Stremio-compatible HTTPS manifest URL যোগ করো।", color = Color.LightGray) }
+                                item { OutlinedTextField(addonUrl, { addonUrl = it }, Modifier.fillMaxWidth(), label = { Text("https://example.com (manifest base URL)") }) }
+                                item { Button(enabled = addonUrl.isNotBlank() && !busy, onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        runCatching { McApi.installStremioAddon(addonUrl) }.onSuccess { addon ->
+                                            addons = addons.filterNot { it.url == addon.url } + addon
+                                            saveAddons(prefs, addons); addonUrl = ""; status = "${addon.name} ইনস্টল হয়েছে"
+                                        }.onFailure { status = "Add-on install ব্যর্থ: ${it.message}" }
+                                        busy = false
+                                    }
+                                }) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Install Stremio Add-on") } }
+                                items(addons) { addon ->
+                                    InfoCard(addon.name, "ID: ${addon.addonId}\nCatalogs: ${addon.catalogs.ifBlank { "manifest পাওয়া গেছে; catalog নেই" }}\n${addon.url}") {
+                                        addons = addons.filterNot { it.url == addon.url }; saveAddons(prefs, addons)
+                                    }
+                                }
+                                item { InfoCard("Stremio support", "বর্তমানে manifest যাচাই ও stream resource lookup আছে। কেবল অনুমোদিত direct HTTPS video URL চালানো যাবে।") }
+                            } else {
+                                item { Text("CloudStream Repository Manager", color = Accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
+                                item { Text("HTTPS repo.json URL যোগ করে repository metadata পরীক্ষা করো। এই সংস্করণে plugin code execute বা install করা হয় না।", color = Color.LightGray) }
+                                item { OutlinedTextField(cloudRepoUrl, { cloudRepoUrl = it }, Modifier.fillMaxWidth(), label = { Text("CloudStream repo.json HTTPS URL") }) }
+                                item { Button(enabled = cloudRepoUrl.isNotBlank() && !busy, onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        runCatching { McApi.inspectCloudStreamRepo(cloudRepoUrl) }.onSuccess { repo ->
+                                            cloudRepos = cloudRepos.filterNot { it.url == repo.url } + repo
+                                            saveCloudRepos(prefs, cloudRepos); cloudRepoUrl = ""; status = "${repo.name} repository যোগ হয়েছে"
+                                        }.onFailure { status = "Repository যাচাই ব্যর্থ: ${it.message}" }
+                                        busy = false
+                                    }
+                                }) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Add Repository") } }
+                                items(cloudRepos) { repo ->
+                                    InfoCard(repo.name, "${repo.description}\nPlugins detected: ${repo.pluginCount}\n${repo.plugins.take(8).joinToString()}\n${repo.url}") {
+                                        cloudRepos = cloudRepos.filterNot { it.url == repo.url }; saveCloudRepos(prefs, cloudRepos)
+                                    }
+                                }
+                                item { InfoCard("Runtime limitation", "এটি repository metadata reader। CloudStream-এর Kotlin/Java plugin runtime, permission sandbox ও compatibility layer এখনো যুক্ত হয়নি; তাই এখানে plugin চালানো বা ডাউনলোড করে execute করা হয় না।") }
+                            }
                         }
                         "Library" -> {
                             item { Text("Watchlist", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
@@ -439,4 +492,24 @@ private fun saveAddons(prefs: android.content.SharedPreferences, list: List<Addo
     val array = JSONArray()
     list.forEach { array.put(JSONObject().put("url", it.url).put("name", it.name).put("id", it.addonId).put("catalogs", it.catalogs)) }
     prefs.edit().putString("addons", array.toString()).apply()
+}
+
+
+private fun loadCloudRepos(prefs: android.content.SharedPreferences): List<CloudRepoEntry> = runCatching {
+    val array = JSONArray(prefs.getString("cloudstream_repos", "[]"))
+    (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { obj ->
+        val pluginsJson = obj.optJSONArray("plugins") ?: JSONArray()
+        CloudRepoEntry(obj.optString("url"), obj.optString("name"), obj.optString("description"), obj.optInt("pluginCount"),
+            (0 until pluginsJson.length()).mapNotNull { pluginsJson.optString(it).takeIf(String::isNotBlank) })
+    } }
+}.getOrDefault(emptyList())
+
+private fun saveCloudRepos(prefs: android.content.SharedPreferences, repos: List<CloudRepoEntry>) {
+    val array = JSONArray()
+    repos.forEach { repo ->
+        val plugins = JSONArray().apply { repo.plugins.forEach { put(it) } }
+        array.put(JSONObject().put("url", repo.url).put("name", repo.name).put("description", repo.description)
+            .put("pluginCount", repo.pluginCount).put("plugins", plugins))
+    }
+    prefs.edit().putString("cloudstream_repos", array.toString()).apply()
 }
