@@ -71,7 +71,12 @@ data class CloudPluginEntry(
     val description: String = "",
     val tvTypes: String = "",
     val authors: String = "",
-    val pluginUrl: String = ""
+    val pluginUrl: String = "",
+    val language: String = "",
+    val fileSize: Long = 0L,
+    val statusCode: Int = 0,
+    val apiVersion: Int = 0,
+    val iconUrl: String = ""
 )
 data class CloudRepoEntry(
     val url: String,
@@ -177,7 +182,12 @@ private object McApi {
                     description = obj.optString("description"),
                     tvTypes = tvTypes,
                     authors = authors,
-                    pluginUrl = obj.optString("url").ifBlank { obj.optString("jarUrl") }
+                    pluginUrl = obj.optString("url").ifBlank { obj.optString("jarUrl") },
+                    language = obj.optString("language"),
+                    fileSize = obj.optLong("fileSize", 0L),
+                    statusCode = obj.optInt("status", 0),
+                    apiVersion = obj.optInt("apiVersion", 0),
+                    iconUrl = obj.optString("iconUrl")
                 )
             }
 
@@ -364,6 +374,13 @@ fun MCStreamApp() {
                                 item { Text("CloudStream Repository Manager", color = Accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
                                 item { Text("HTTPS repo.json অথবা plugins.json URL যোগ করো। Plugin metadata, version, type ও description দেখানো হবে; plugin code execute বা install করা হয় না।", color = Color.LightGray) }
                                 item { OutlinedTextField(cloudRepoUrl, { cloudRepoUrl = it }, Modifier.fillMaxWidth(), label = { Text("CloudStream repo.json / plugins.json HTTPS URL") }) }
+                                item {
+                                    OutlinedButton(onClick = {
+                                        cloudRepoUrl = "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json"
+                                    }, modifier = Modifier.fillMaxWidth()) {
+                                        Text("Phisher98 Repository URL বসাও")
+                                    }
+                                }
                                 item { Button(enabled = cloudRepoUrl.isNotBlank() && !busy, onClick = {
                                     scope.launch {
                                         busy = true
@@ -390,6 +407,10 @@ fun MCStreamApp() {
                                                     if (plugin.version.isNotBlank()) add("Version: ${plugin.version}")
                                                     if (plugin.tvTypes.isNotBlank()) add("Types: ${plugin.tvTypes}")
                                                     if (plugin.authors.isNotBlank()) add("Authors: ${plugin.authors}")
+                                                    if (plugin.language.isNotBlank()) add("Language: ${plugin.language}")
+                                                    if (plugin.fileSize > 0L) add("Package size: ${plugin.fileSize} bytes")
+                                                    if (plugin.statusCode != 0) add("Repository status: ${plugin.statusCode}")
+                                                    if (plugin.apiVersion > 0) add("API version: ${plugin.apiVersion}")
                                                     if (plugin.description.isNotBlank()) add(plugin.description)
                                                 }.joinToString("\n")
                                                 if (details.isNotBlank()) Text(details, color = Color.LightGray, fontSize = 12.sp)
@@ -605,7 +626,12 @@ private fun loadCloudRepos(prefs: android.content.SharedPreferences): List<Cloud
                 description = plugin.optString("description"),
                 tvTypes = plugin.optString("tvTypes"),
                 authors = plugin.optString("authors"),
-                pluginUrl = plugin.optString("pluginUrl")
+                pluginUrl = plugin.optString("pluginUrl"),
+                language = plugin.optString("language"),
+                fileSize = plugin.optLong("fileSize", 0L),
+                statusCode = plugin.optInt("statusCode", 0),
+                apiVersion = plugin.optInt("apiVersion", 0),
+                iconUrl = plugin.optString("iconUrl")
             )
         }
         CloudRepoEntry(
@@ -627,7 +653,12 @@ private fun saveCloudRepos(prefs: android.content.SharedPreferences, repos: List
                     .put("description", plugin.description)
                     .put("tvTypes", plugin.tvTypes)
                     .put("authors", plugin.authors)
-                    .put("pluginUrl", plugin.pluginUrl))
+                    .put("pluginUrl", plugin.pluginUrl)
+                    .put("language", plugin.language)
+                    .put("fileSize", plugin.fileSize)
+                    .put("statusCode", plugin.statusCode)
+                    .put("apiVersion", plugin.apiVersion)
+                    .put("iconUrl", plugin.iconUrl))
             }
         }
         array.put(JSONObject()
