@@ -71,12 +71,7 @@ data class CloudPluginEntry(
     val description: String = "",
     val tvTypes: String = "",
     val authors: String = "",
-    val pluginUrl: String = "",
-    val language: String = "",
-    val fileSize: Long = 0L,
-    val statusCode: Int = 0,
-    val apiVersion: Int = 0,
-    val iconUrl: String = ""
+    val pluginUrl: String = ""
 )
 data class CloudRepoEntry(
     val url: String,
@@ -182,12 +177,7 @@ private object McApi {
                     description = obj.optString("description"),
                     tvTypes = tvTypes,
                     authors = authors,
-                    pluginUrl = obj.optString("url").ifBlank { obj.optString("jarUrl") },
-                    language = obj.optString("language"),
-                    fileSize = obj.optLong("fileSize", 0L),
-                    statusCode = obj.optInt("status", 0),
-                    apiVersion = obj.optInt("apiVersion", 0),
-                    iconUrl = obj.optString("iconUrl")
+                    pluginUrl = obj.optString("url").ifBlank { obj.optString("jarUrl") }
                 )
             }
 
@@ -289,6 +279,8 @@ fun MCStreamApp() {
     var extensionManager by remember { mutableStateOf("Stremio") }
     var cloudRepoUrl by remember { mutableStateOf("") }
     var cloudRepos by remember { mutableStateOf(loadCloudRepos(prefs)) }
+    var installedCloudPlugins by remember { mutableStateOf(loadCloudInstalled(prefs)) }
+    var selectedCloudPlugin by remember { mutableStateOf<CloudPluginEntry?>(null) }
     var watchlist by remember { mutableStateOf(loadSaved(prefs, "watchlist")) }
     var history by remember { mutableStateOf(loadSaved(prefs, "history")) }
 
@@ -306,6 +298,34 @@ fun MCStreamApp() {
             PlayerScreen(title = playerTitle, url = streamUrl, subtitleUrl = subtitleUrl,
                 onSubtitleChange = { subtitleUrl = it }, onClose = { showPlayer = false })
         } else {
+            selectedCloudPlugin?.let { plugin ->
+                val pluginKey = cloudPluginKey(plugin)
+                AlertDialog(
+                    onDismissRequest = { selectedCloudPlugin = null },
+                    title = { Text(plugin.name) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("ID: ${plugin.internalName.ifBlank { "N/A" }}")
+                            Text("Version: ${plugin.version.ifBlank { "Unknown" }}")
+                            Text("Types: ${plugin.tvTypes.ifBlank { "Not specified" }}")
+                            Text("Authors: ${plugin.authors.ifBlank { "Not specified" }}")
+                            Text(plugin.description.ifBlank { "No description supplied by repository." })
+                            Text("নিরাপত্তা: এই build-এ plugin package execute করা হয় না। ‘My Extensions’-এ যোগ করলে শুধু metadata ও version স্থানীয়ভাবে সংরক্ষিত হবে।", color = Color(0xFFFFCC80))
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            installedCloudPlugins = installedCloudPlugins + (pluginKey to plugin.version)
+                            saveCloudInstalled(prefs, installedCloudPlugins)
+                            selectedCloudPlugin = null
+                            status = "${plugin.name} My Extensions-এ যোগ হয়েছে (metadata only)"
+                        }) { Text(if (installedCloudPlugins.containsKey(pluginKey)) "Update saved version" else "Add to My Extensions") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { selectedCloudPlugin = null }) { Text("Close") }
+                    }
+                )
+            }
             Scaffold(containerColor = Page, bottomBar = {
                 NavigationBar(containerColor = Panel) {
                     listOf("Home" to Icons.Default.Home, "Search" to Icons.Default.Search,
@@ -320,7 +340,7 @@ fun MCStreamApp() {
                     item {
                         Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("MCStream", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-                            Text("v1.1", color = Accent)
+                            Text("v1.2", color = Accent)
                         }
                     }
                     item { Text(status, color = Color.LightGray, fontSize = 12.sp) }
@@ -372,15 +392,8 @@ fun MCStreamApp() {
                                 item { InfoCard("Stremio support", "বর্তমানে manifest যাচাই ও stream resource lookup আছে। কেবল অনুমোদিত direct HTTPS video URL চালানো যাবে।") }
                             } else {
                                 item { Text("CloudStream Repository Manager", color = Accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
-                                item { Text("HTTPS repo.json অথবা plugins.json URL যোগ করো। Plugin metadata, version, type ও description দেখানো হবে; plugin code execute বা install করা হয় না।", color = Color.LightGray) }
+                                item { Text("HTTPS repo.json অথবা plugins.json URL যোগ করো। Plugin-এর বিস্তারিত দেখো, My Extensions-এ metadata সংরক্ষণ করো এবং repository refresh করে version পরিবর্তন যাচাই করো।", color = Color.LightGray) }
                                 item { OutlinedTextField(cloudRepoUrl, { cloudRepoUrl = it }, Modifier.fillMaxWidth(), label = { Text("CloudStream repo.json / plugins.json HTTPS URL") }) }
-                                item {
-                                    OutlinedButton(onClick = {
-                                        cloudRepoUrl = "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json"
-                                    }, modifier = Modifier.fillMaxWidth()) {
-                                        Text("Phisher98 Repository URL বসাও")
-                                    }
-                                }
                                 item { Button(enabled = cloudRepoUrl.isNotBlank() && !busy, onClick = {
                                     scope.launch {
                                         busy = true
@@ -400,31 +413,57 @@ fun MCStreamApp() {
                                         Text(repo.description, color = Color.LightGray, fontSize = 13.sp)
                                         Text("Plugins: ${repo.pluginCount}", color = Accent, fontWeight = FontWeight.SemiBold)
                                         repo.plugins.take(30).forEach { plugin ->
-                                            Column(Modifier.fillMaxWidth().background(Page, RoundedCornerShape(10.dp)).padding(10.dp)) {
+                                            val pluginKey = cloudPluginKey(plugin)
+                                            val savedVersion = installedCloudPlugins[pluginKey]
+                                            Column(Modifier.fillMaxWidth().background(Page, RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                                 Text(plugin.name, color = Color.White, fontWeight = FontWeight.SemiBold)
-                                                val details = buildList {
-                                                    if (plugin.internalName.isNotBlank()) add("ID: ${plugin.internalName}")
-                                                    if (plugin.version.isNotBlank()) add("Version: ${plugin.version}")
-                                                    if (plugin.tvTypes.isNotBlank()) add("Types: ${plugin.tvTypes}")
-                                                    if (plugin.authors.isNotBlank()) add("Authors: ${plugin.authors}")
-                                                    if (plugin.language.isNotBlank()) add("Language: ${plugin.language}")
-                                                    if (plugin.fileSize > 0L) add("Package size: ${plugin.fileSize} bytes")
-                                                    if (plugin.statusCode != 0) add("Repository status: ${plugin.statusCode}")
-                                                    if (plugin.apiVersion > 0) add("API version: ${plugin.apiVersion}")
-                                                    if (plugin.description.isNotBlank()) add(plugin.description)
-                                                }.joinToString("\n")
-                                                if (details.isNotBlank()) Text(details, color = Color.LightGray, fontSize = 12.sp)
+                                                Text("Version: ${plugin.version.ifBlank { "Unknown" }} · ${plugin.tvTypes.ifBlank { "Type unspecified" }}", color = Color.LightGray, fontSize = 12.sp)
+                                                if (savedVersion != null) Text(if (savedVersion == plugin.version) "My Extensions · Saved" else "Update available: $savedVersion → ${plugin.version}", color = Accent, fontSize = 11.sp)
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    OutlinedButton(onClick = { selectedCloudPlugin = plugin }) { Text("Details") }
+                                                    Button(onClick = {
+                                                        installedCloudPlugins = installedCloudPlugins + (pluginKey to plugin.version)
+                                                        saveCloudInstalled(prefs, installedCloudPlugins)
+                                                        status = "${plugin.name} My Extensions-এ যোগ হয়েছে (metadata only)"
+                                                    }) { Text(if (savedVersion == null) "Add" else "Save version") }
+                                                    if (savedVersion != null) TextButton(onClick = {
+                                                        installedCloudPlugins = installedCloudPlugins - pluginKey
+                                                        saveCloudInstalled(prefs, installedCloudPlugins)
+                                                    }) { Text("Remove") }
+                                                }
                                             }
                                         }
                                         if (repo.plugins.size > 30) Text("আরও ${repo.plugins.size - 30}টি Plugin metadata আছে।", color = Color.LightGray, fontSize = 12.sp)
                                         Text(repo.url, color = Color.Gray, fontSize = 10.sp)
-                                        OutlinedButton(onClick = {
-                                            cloudRepos = cloudRepos.filterNot { it.url == repo.url }
-                                            saveCloudRepos(prefs, cloudRepos)
-                                        }) { Text("Remove Repository") }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(enabled = !busy, onClick = {
+                                                scope.launch {
+                                                    busy = true
+                                                    runCatching { McApi.inspectCloudStreamRepo(repo.url) }
+                                                        .onSuccess { refreshed ->
+                                                            cloudRepos = cloudRepos.map { if (it.url == repo.url) refreshed else it }
+                                                            saveCloudRepos(prefs, cloudRepos)
+                                                            status = "${refreshed.name} refresh হয়েছে · ${refreshed.pluginCount}টি Plugin"
+                                                        }
+                                                        .onFailure { status = "Refresh ব্যর্থ: ${it.message}" }
+                                                    busy = false
+                                                }
+                                            }) { Text("Refresh") }
+                                            OutlinedButton(onClick = {
+                                                cloudRepos = cloudRepos.filterNot { it.url == repo.url }
+                                                saveCloudRepos(prefs, cloudRepos)
+                                            }) { Text("Remove Repository") }
+                                        }
                                     }
                                 }
-                                item { InfoCard("Runtime limitation", "এটি repository metadata reader। CloudStream-এর Kotlin/Java plugin runtime, permission sandbox ও compatibility layer এখনো যুক্ত হয়নি; তাই এখানে plugin চালানো বা ডাউনলোড করে execute করা হয় না।") }
+                                item { InfoCard("My Extensions & Runtime", "Add/Save version করলে Plugin metadata এই ডিভাইসে সংরক্ষিত হয়; Refresh দিয়ে repository-র version পরিবর্তন দেখা যায়। এই সংস্করণে CloudStream-এর executable Kotlin/Java runtime নেই, তাই কোনো third-party plugin package download বা execute করা হয় না। কেবল নিজস্ব/অনুমোদিত provider adapter যুক্ত করা যাবে।") }
+                                item { Text("My Extensions · ${installedCloudPlugins.size}", color = Accent, fontWeight = FontWeight.Bold) }
+                                items(installedCloudPlugins.entries.toList(), key = { it.key }) { saved ->
+                                    InfoCard(saved.key, "Saved version: ${saved.value}\nMetadata only — runtime execution disabled") {
+                                        installedCloudPlugins = installedCloudPlugins - saved.key
+                                        saveCloudInstalled(prefs, installedCloudPlugins)
+                                    }
+                                }
                             }
                         }
                         "Library" -> {
@@ -612,6 +651,20 @@ private fun saveAddons(prefs: android.content.SharedPreferences, list: List<Addo
 }
 
 
+private fun cloudPluginKey(plugin: CloudPluginEntry): String =
+    plugin.internalName.ifBlank { plugin.name }.trim().lowercase()
+
+private fun loadCloudInstalled(prefs: android.content.SharedPreferences): Map<String, String> = runCatching {
+    val json = JSONObject(prefs.getString("cloudstream_installed", "{}") ?: "{}")
+    buildMap { val keys = json.keys(); while (keys.hasNext()) { val key = keys.next(); put(key, json.optString(key)) } }
+}.getOrDefault(emptyMap())
+
+private fun saveCloudInstalled(prefs: android.content.SharedPreferences, installed: Map<String, String>) {
+    val json = JSONObject()
+    installed.forEach { (key, version) -> json.put(key, version) }
+    prefs.edit().putString("cloudstream_installed", json.toString()).apply()
+}
+
 private fun loadCloudRepos(prefs: android.content.SharedPreferences): List<CloudRepoEntry> = runCatching {
     val array = JSONArray(prefs.getString("cloudstream_repos", "[]"))
     (0 until array.length()).mapNotNull { i ->
@@ -626,12 +679,7 @@ private fun loadCloudRepos(prefs: android.content.SharedPreferences): List<Cloud
                 description = plugin.optString("description"),
                 tvTypes = plugin.optString("tvTypes"),
                 authors = plugin.optString("authors"),
-                pluginUrl = plugin.optString("pluginUrl"),
-                language = plugin.optString("language"),
-                fileSize = plugin.optLong("fileSize", 0L),
-                statusCode = plugin.optInt("statusCode", 0),
-                apiVersion = plugin.optInt("apiVersion", 0),
-                iconUrl = plugin.optString("iconUrl")
+                pluginUrl = plugin.optString("pluginUrl")
             )
         }
         CloudRepoEntry(
@@ -653,12 +701,7 @@ private fun saveCloudRepos(prefs: android.content.SharedPreferences, repos: List
                     .put("description", plugin.description)
                     .put("tvTypes", plugin.tvTypes)
                     .put("authors", plugin.authors)
-                    .put("pluginUrl", plugin.pluginUrl)
-                    .put("language", plugin.language)
-                    .put("fileSize", plugin.fileSize)
-                    .put("statusCode", plugin.statusCode)
-                    .put("apiVersion", plugin.apiVersion)
-                    .put("iconUrl", plugin.iconUrl))
+                    .put("pluginUrl", plugin.pluginUrl))
             }
         }
         array.put(JSONObject()
